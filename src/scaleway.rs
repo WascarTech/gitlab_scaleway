@@ -41,6 +41,10 @@ const VOLUME_DETACH_TIMEOUT_SECS: u64 = 60;
 const VOLUME_DELETE_ATTEMPTS: u32 = 3;
 /// Delay between volume deletion attempts, in seconds.
 const VOLUME_DELETE_DELAY_SECS: u64 = 3;
+/// Attempts to delete a server before giving up.
+const SERVER_DELETE_ATTEMPTS: u32 = 3;
+/// Delay between server deletion attempts, in seconds.
+const SERVER_DELETE_DELAY_SECS: u64 = 3;
 
 /// Errors that can occur during Scaleway API calls.
 #[derive(Error, Debug)]
@@ -312,6 +316,22 @@ pub fn creation_outcome_unknown(error: &ScalewayError) -> bool {
         error,
         ScalewayError::Request(_)
             | ScalewayError::Parse(_)
+            | ScalewayError::Api {
+                status: 408 | 500 | 502 | 503 | 504,
+                ..
+            }
+    )
+}
+
+/// Returns true when a failed server DELETE may succeed on a retry.
+///
+/// Scaleway occasionally answers `DELETE /servers/{id}` with a 5xx immediately
+/// after a failed provisioning step. A single attempt used to turn that
+/// transient error into a tracked-but-unschedulable runner.
+fn is_retryable_delete_error(error: &ScalewayError) -> bool {
+    matches!(
+        error,
+        ScalewayError::Request(_)
             | ScalewayError::Api {
                 status: 408 | 500 | 502 | 503 | 504,
                 ..
@@ -732,11 +752,23 @@ impl ScalewayClient {
 
     async fn delete_server(&self, zone: &str, server_id: &str) -> Result<(), ScalewayError> {
         let url = zone_url(zone, &format!("/servers/{}", server_id));
-        match self.delete_url(&url).await {
-            Ok(()) => Ok(()),
-            Err(ScalewayError::Api { status: 404, .. }) => Ok(()),
-            Err(e) => Err(e),
+        for attempt in 1..=SERVER_DELETE_ATTEMPTS {
+            match self.delete_url(&url).await {
+                Ok(()) => return Ok(()),
+                Err(ScalewayError::Api { status: 404, .. }) => return Ok(()),
+                Err(e) if !is_retryable_delete_error(&e) || attempt == SERVER_DELETE_ATTEMPTS => {
+                    return Err(e);
+                }
+                Err(e) => {
+                    warn!(
+                        "Delete server {} failed (attempt {}/{}): {}",
+                        server_id, attempt, SERVER_DELETE_ATTEMPTS, e
+                    );
+                    sleep(Duration::from_secs(SERVER_DELETE_DELAY_SECS)).await;
+                }
+            }
         }
+        unreachable!("loop always returns on the final attempt")
     }
 
     /// Deletes volumes via the Block Storage API.
@@ -1207,5 +1239,36 @@ mod tests {
         assert_eq!(iops_to_apply("sbs_volume", Some(15_000)), Some(15_000));
         assert_eq!(iops_to_apply("l_ssd", Some(15_000)), None);
         assert_eq!(iops_to_apply("l_ssd", None), None);
+    }
+
+    #[test]
+    fn test_is_retryable_delete_error() {
+        for status in [408, 500, 502, 503, 504] {
+            let error = ScalewayError::Api {
+                status,
+                message: "transient".to_string(),
+            };
+            assert!(
+                is_retryable_delete_error(&error),
+                "status {} should be retried",
+                status
+            );
+        }
+
+        for status in [400, 401, 403, 404, 409, 412, 429] {
+            let error = ScalewayError::Api {
+                status,
+                message: "definitive".to_string(),
+            };
+            assert!(
+                !is_retryable_delete_error(&error),
+                "status {} should not be retried",
+                status
+            );
+        }
+
+        assert!(!is_retryable_delete_error(&ScalewayError::InvalidConfig(
+            "bad".to_string()
+        )));
     }
 }

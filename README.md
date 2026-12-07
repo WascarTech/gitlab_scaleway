@@ -157,6 +157,12 @@ The state file records the zone each runner was created in, so deletion always t
 
 Marketplace image labels such as `ubuntu_noble` work in every zone. A local image UUID only exists in one zone, so it defeats the fallback; use a label if you want the full list to be usable.
 
+### Recovery from a stuck runner
+
+The orchestrator re-checks the server recorded in `config/state.json` on every poll, not only at startup. If the recorded server has disappeared from Scaleway, its volumes and reserved IPs are released, the state is cleared, and the next poll provisions a new runner with the normal zone fallback. A recorded server that exists but cannot serve jobs (`stopped`, or `running` without an IPv4) is terminated and replaced; `starting`/`stopping`/`locked` servers are left alone.
+
+This closes a deadlock: when a provisioning attempt could not be cleaned up, the server was recorded in state and the fallback stopped. Pending jobs then kept the orchestrator away from the idle-deletion path, so it waited forever on a server that no longer existed. Restarting the process still works as a manual recovery: startup verification reconciles `state.json` with Scaleway and cleans up recorded resources.
+
 ### Runner Options
 
 | Option | Type | Default | Description |

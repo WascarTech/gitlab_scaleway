@@ -34,7 +34,7 @@ use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, Lay
 use crate::cloud_init::generate_cloud_init;
 use crate::config::{load_runner_config, Config};
 use crate::csv_log::CsvLogger;
-use crate::gitlab::GitLabClient;
+use crate::gitlab::{ActiveJob, GitLabClient};
 use crate::scaleway::{
     server_has_public_ipv4, server_owned_ip_ids, server_volume_ids, ScalewayClient, Server,
 };
@@ -401,6 +401,117 @@ fn runner_health(state: &str, has_ipv4: bool) -> RunnerHealth {
     }
 }
 
+/// What the polling loop should do on this tick.
+#[derive(Debug, PartialEq, Eq)]
+enum TickAction {
+    /// No runner recorded and jobs are waiting: provision one.
+    CreateRunner,
+    /// A runner is recorded and jobs are waiting: verify it still exists.
+    VerifyRunner,
+    /// No jobs are waiting but a runner is recorded: maybe delete it.
+    MaybeDeleteRunner,
+    /// No jobs and no runner: nothing to do.
+    Idle,
+}
+
+/// Chooses the tick action from the job and runner states.
+///
+/// A recorded runner must be re-verified even while jobs are active: a server
+/// that vanished after a failed provisioning attempt otherwise keeps the
+/// orchestrator in the "server running" branch forever.
+fn tick_action(has_active_jobs: bool, has_runner: bool) -> TickAction {
+    match (has_active_jobs, has_runner) {
+        (true, false) => TickAction::CreateRunner,
+        (true, true) => TickAction::VerifyRunner,
+        (false, true) => TickAction::MaybeDeleteRunner,
+        (false, false) => TickAction::Idle,
+    }
+}
+
+/// What to do with the server recorded in state.
+#[derive(Debug, PartialEq, Eq)]
+enum RecordedRunnerAction {
+    /// The server no longer exists at Scaleway: clean up and provision again.
+    Reprovision,
+    /// The server still exists: verify that it can serve jobs.
+    CheckHealth,
+}
+
+/// Decides whether a recorded server must be reprovisioned or health-checked.
+fn recorded_runner_action(server: Option<&Server>) -> RecordedRunnerAction {
+    match server {
+        None => RecordedRunnerAction::Reprovision,
+        Some(_) => RecordedRunnerAction::CheckHealth,
+    }
+}
+
+/// Finds the server recorded in state, or `None` when Scaleway no longer has it.
+///
+/// The recorded zone is authoritative. If the server is not there, the
+/// configured zones are searched in priority order.
+async fn locate_recorded_server(
+    scaleway_client: &ScalewayClient,
+    config: &Config,
+    runner: &RunnerState,
+) -> Result<Option<(String, Server)>> {
+    if !runner.zone.is_empty() {
+        if let Some(server) = scaleway_client
+            .get_server(&runner.zone, &runner.server_id)
+            .await?
+        {
+            return Ok(Some((runner.zone.clone(), server)));
+        }
+    }
+
+    for zone in &config.scaleway.zones {
+        if zone == &runner.zone {
+            continue;
+        }
+        if let Some(server) = scaleway_client.get_server(zone, &runner.server_id).await? {
+            return Ok(Some((zone.clone(), server)));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Reconciles the recorded runner with Scaleway on every tick.
+///
+/// The startup check alone is not enough: a server can disappear (or become
+/// unusable) while pending jobs keep the orchestrator from reaching the
+/// deletion path. Without this check, a server recorded by a failed
+/// provisioning attempt deadlocks provisioning until the next restart.
+async fn reconcile_recorded_runner(
+    scaleway_client: &ScalewayClient,
+    config: &Config,
+    state: &mut OrchestratorState,
+) -> Result<()> {
+    let runner = match &state.runner {
+        Some(runner) => runner.clone(),
+        None => return Ok(()),
+    };
+
+    let located = locate_recorded_server(scaleway_client, config, &runner).await?;
+    match recorded_runner_action(located.as_ref().map(|(_, server)| server)) {
+        RecordedRunnerAction::Reprovision => {
+            warn!(
+                "Runner {} (ID: {}) no longer exists at Scaleway; clearing state so it can \
+                 be reprovisioned",
+                runner.server_name, runner.server_id
+            );
+            cleanup_runner_resources(scaleway_client, state, &runner).await;
+            state.clear_runner();
+        }
+        RecordedRunnerAction::CheckHealth => {
+            if let Some((zone, server)) = located {
+                ensure_runner_healthy(scaleway_client, state, &zone, &server).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Terminates a runner that cannot serve traffic and clears its state.
 async fn ensure_runner_healthy(
     scaleway_client: &ScalewayClient,
@@ -584,47 +695,77 @@ async fn orchestration_tick(
         .await?;
     let has_active = !active_jobs.is_empty();
 
-    if has_active {
-        // There are active jobs - ensure server exists
-        if !state.has_runner() {
-            // No server present - create one
-            let first_job = &active_jobs[0];
-            info!(
-                "Active job found: {} (ID: {}) in {}",
-                first_job.job.status, first_job.job.id, first_job.project.path_with_namespace
-            );
-
-            create_runner(
+    match tick_action(has_active, state.has_runner()) {
+        TickAction::CreateRunner => {
+            create_runner_for_active_job(
                 scaleway_client,
                 csv_logger,
                 cloud_init,
                 config,
                 state,
-                &first_job.project.path_with_namespace,
-                first_job.job.id,
+                &active_jobs[0],
             )
             .await?;
-        } else {
-            // Server is already running
-            if let Some(uptime) = state.runner_uptime() {
-                info!(
-                    "Server running ({}min), {} active job(s)",
-                    uptime,
-                    active_jobs.len()
-                );
+        }
+        TickAction::VerifyRunner => {
+            reconcile_recorded_runner(scaleway_client, config, state).await?;
+            if state.has_runner() {
+                if let Some(uptime) = state.runner_uptime() {
+                    info!(
+                        "Server running ({}min), {} active job(s)",
+                        uptime,
+                        active_jobs.len()
+                    );
+                }
+            } else {
+                // The recorded server vanished while jobs were waiting;
+                // provision a replacement now instead of waiting a full poll.
+                create_runner_for_active_job(
+                    scaleway_client,
+                    csv_logger,
+                    cloud_init,
+                    config,
+                    state,
+                    &active_jobs[0],
+                )
+                .await?;
             }
         }
-    } else {
-        // No active jobs
-        if state.has_runner() {
-            // Server is running, but no jobs anymore - check if we should delete
+        TickAction::MaybeDeleteRunner => {
             maybe_delete_runner(scaleway_client, csv_logger, config, state).await?;
-        } else {
+        }
+        TickAction::Idle => {
             info!("No active jobs, no server active - waiting...");
         }
     }
 
     Ok(())
+}
+
+/// Provisions a runner for the first active job.
+async fn create_runner_for_active_job(
+    scaleway_client: &ScalewayClient,
+    csv_logger: &CsvLogger,
+    cloud_init: &str,
+    config: &Config,
+    state: &mut OrchestratorState,
+    active_job: &ActiveJob,
+) -> Result<()> {
+    info!(
+        "Active job found: {} (ID: {}) in {}",
+        active_job.job.status, active_job.job.id, active_job.project.path_with_namespace
+    );
+
+    create_runner(
+        scaleway_client,
+        csv_logger,
+        cloud_init,
+        config,
+        state,
+        &active_job.project.path_with_namespace,
+        active_job.job.id,
+    )
+    .await
 }
 
 /// Creates a new runner server.
@@ -825,6 +966,39 @@ mod tests {
         assert_eq!(
             runner_health("unexpected", true),
             RunnerHealth::LeaveTransient
+        );
+    }
+
+    #[test]
+    fn test_tick_action_verifies_a_recorded_runner_while_jobs_are_active() {
+        assert_eq!(tick_action(true, true), TickAction::VerifyRunner);
+    }
+
+    #[test]
+    fn test_tick_action_creates_a_runner_when_none_is_recorded() {
+        assert_eq!(tick_action(true, false), TickAction::CreateRunner);
+    }
+
+    #[test]
+    fn test_recorded_runner_action_reprovisions_when_the_server_is_gone() {
+        assert_eq!(
+            recorded_runner_action(None),
+            RecordedRunnerAction::Reprovision
+        );
+    }
+
+    #[test]
+    fn test_recorded_runner_action_checks_health_when_the_server_exists() {
+        let server = Server {
+            id: "srv-1".to_string(),
+            name: "runner".to_string(),
+            state: "stopped".to_string(),
+            public_ips: vec![],
+            volumes: Default::default(),
+        };
+        assert_eq!(
+            recorded_runner_action(Some(&server)),
+            RecordedRunnerAction::CheckHealth
         );
     }
 
