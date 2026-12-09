@@ -12,7 +12,7 @@ use crate::scaleway::{
     classify_creation_failure, creation_outcome_unknown, server_has_public_ipv4, server_volume_ids,
     CreationFailure, ScalewayClient, ScalewayError, Server,
 };
-use crate::state::{OrchestratorState, RunnerState, ZonedId};
+use crate::state::{OrchestratorState, ZonedId};
 
 /// A fully provisioned runner.
 pub struct ProvisionedRunner {
@@ -85,12 +85,13 @@ async fn try_zone(
     // create request before it can become a duplicate.
     match client.find_server_by_name(zone, runner_name).await {
         Ok(Some(existing)) => {
-            return Err(AttemptError::Abort(anyhow::anyhow!(
-                "A server named '{}' already exists in zone {} (ID: {}); \
-                 refusing to create a duplicate",
-                runner_name,
-                zone,
-                existing.id
+            // A server with our name already lives in this zone, so creating a
+            // second one here is refused. That is a reason to skip this zone, not
+            // to abandon the whole provisioning: another zone can still host the
+            // runner, and refusing the fallback left the pool empty for hours.
+            return Err(AttemptError::NextZone(format!(
+                "a server named '{}' already exists in this zone (ID: {})",
+                runner_name, existing.id
             )));
         }
         Ok(None) => {}
@@ -192,7 +193,17 @@ async fn try_zone(
     }
 }
 
-/// Cleans up a failed attempt and decides whether another zone may be tried.
+/// Cleans up a failed attempt and then hands over to the next zone.
+///
+/// A cleanup failure must not cancel the fallback. The usual reason an attempt
+/// fails after the server exists is a zone without capacity (a 412 out of stock
+/// on power-on), which is precisely what trying another zone is for. Refusing to
+/// fall back because Scaleway would not delete the unstartable server left the
+/// pool with no runner at all until an operator noticed.
+///
+/// Nothing is lost by moving on: the volumes and the IP are queued for retry in
+/// the state, and the server id is logged at error level so a leftover instance
+/// can be reaped.
 async fn handle_failed_attempt(
     client: &ScalewayClient,
     state: &mut OrchestratorState,
@@ -201,25 +212,22 @@ async fn handle_failed_attempt(
     ip_id: &str,
     reason: &str,
 ) -> AttemptError {
-    if cleanup_attempt(client, state, zone, server, ip_id).await {
-        AttemptError::NextZone(reason.to_string())
-    } else {
-        track_server(state, zone, server, ip_id);
-        AttemptError::Abort(anyhow::anyhow!(
-            "Server {} in zone {} could not be cleaned up after a provisioning failure; \
-             tracking it for later cleanup: {}",
-            server.id,
-            zone,
-            reason
-        ))
+    if !cleanup_attempt(client, state, zone, server, ip_id).await {
+        error!(
+            "Server {} in zone {} could not be cleaned up after a provisioning failure \
+             ({}); its volumes and IP are queued for retry, trying the next zone",
+            server.id, zone, reason
+        );
     }
+    AttemptError::NextZone(reason.to_string())
 }
 
 /// Terminates the server and releases its volumes and IP.
 ///
-/// Returns true when the server is gone, which makes it safe to try another
-/// zone. Volume/IP deletion failures are persisted for retry, so they do not
-/// block the fallback.
+/// Returns false when the server itself could not be deleted. The volumes and the
+/// IP are queued for retry in both cases: a server that still exists keeps its
+/// volumes attached, so their deletion fails now and succeeds once the server is
+/// gone, and losing track of them is what leaks a paid IP for ever.
 async fn cleanup_attempt(
     client: &ScalewayClient,
     state: &mut OrchestratorState,
@@ -227,12 +235,13 @@ async fn cleanup_attempt(
     server: &Server,
     ip_id: &str,
 ) -> bool {
+    let mut cleaned = true;
     if let Err(e) = client.terminate_server(zone, &server.id).await {
         error!(
             "Could not terminate server {} in zone {}: {}",
             server.id, zone, e
         );
-        return false;
+        cleaned = false;
     }
 
     let volumes: Vec<ZonedId> = server_volume_ids(server)
@@ -252,7 +261,7 @@ async fn cleanup_attempt(
     let failed = client.delete_ips(&ips).await;
     state.add_pending_ips(failed);
 
-    true
+    cleaned
 }
 
 /// Releases the reserved IP of an attempt that never created a server.
@@ -268,17 +277,6 @@ async fn release_ip(
     };
     let failed = client.delete_ips(std::slice::from_ref(&ip)).await;
     state.add_pending_ips(failed);
-}
-
-/// Persists an un-cleanable server so it is not leaked.
-fn track_server(state: &mut OrchestratorState, zone: &str, server: &Server, ip_id: &str) {
-    state.set_runner(RunnerState::new(
-        server.id.clone(),
-        server.name.clone(),
-        zone.to_string(),
-        server_volume_ids(server),
-        vec![ip_id.to_string()],
-    ));
 }
 
 fn classify_failure(error: ScalewayError) -> AttemptError {
